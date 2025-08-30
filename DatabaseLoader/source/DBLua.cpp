@@ -26,16 +26,55 @@ RValue ObjectToValue(sol::object obj)
 		return RValue(obj.as<string_view>());
 	}
 }
-sol::lua_value ValueToObject(RValue obj)
+sol::lua_value ValueToObject(lua_State* state, RValue obj)
 {
 	switch (obj.m_Kind)
 	{
 	case YYTK::VALUE_REAL:
-		return sol::lua_value(modState[currentState], obj.ToDouble());
+		return sol::lua_value(state, obj.ToDouble());
+	case YYTK::VALUE_INT64:
+	case YYTK::VALUE_INT32:
+		return sol::lua_value(state, obj.ToInt64());
 	case YYTK::VALUE_BOOL:
-		return sol::lua_value(modState[currentState], obj.ToBoolean());
+		return sol::lua_value(state, obj.ToBoolean());
 	case YYTK::VALUE_STRING:
-		return sol::lua_value(modState[currentState], obj.ToString());
+		return sol::lua_value(state, obj.ToString());
+	case YYTK::VALUE_UNDEFINED:
+		return sol::lua_value(state, nullptr);
+	case YYTK::VALUE_ARRAY:
+	{
+		std::vector<RValue> vals = obj.ToVector();
+		sol::state_view sview(state);
+		sol::table ret = sview.create_table();
+		for (int i = 0; i < vals.size(); i++) {
+			ret[i + 1] = ValueToObject(state, vals[i]);
+		}
+		return ret;
+	}
+	case YYTK::VALUE_REF:
+	{
+		sol::state_view sview(state);
+		sol::table ret = sview.create_table();
+
+		std::vector<RValue> fields = g_YYTKInterface->CallBuiltin("variable_struct_get_names", {obj}).ToVector();
+		for (auto& rvalue : fields) {
+			std::string field = rvalue.ToString();
+			ret[field] = ValueToObject(state, g_YYTKInterface->CallBuiltin("variable_struct_get", {obj, rvalue}));
+		}
+		return ret;
+	}
+	case YYTK::VALUE_OBJECT:
+	{
+		std::map<std::string, RValue> val = obj.ToMap();
+		sol::state_view sview(state);
+		sol::table ret = sview.create_table();
+		for (auto& it : val) {
+			ret[it.first] = ValueToObject(state, it.second);
+		}
+		return ret;
+	}
+	default:
+		return sol::lua_value(state, nullptr);
 	}
 }
 RValue DatabaseLoader::DBLua::CallBuiltinLua(
@@ -150,13 +189,7 @@ void DatabaseLoader::DBLua::InvokeWithObjectIndex(string Object, sol::protected_
 			}
 		);
 
-		sol::protected_function_result result = func.call(g_YYTKInterface->CallBuiltin("variable_instance_get", { instance, "id" }).ToDouble());
-		if (!result.valid())
-		{
-			sol::error error = result;
-
-			g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-		}
+		func.call(g_YYTKInterface->CallBuiltin("variable_instance_get", { instance, "id" }).ToDouble());
 	}
 }
 void DatabaseLoader::DBLua::InvokeWithCustomData(string Name, sol::protected_function func)
@@ -185,12 +218,7 @@ void DatabaseLoader::DBLua::InvokeWithCustomData(string Name, sol::protected_fun
 		{
 			if (g_YYTKInterface->CallBuiltin("variable_instance_get", { instance, "myr_CustomName" }).ToString() == Name)
 			{
-				sol::protected_function_result result = func.call(g_YYTKInterface->CallBuiltin("variable_instance_get", { instance, "id" }).ToDouble());
-				if (!result.valid())
-				{
-					sol::error error = result;
-					g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-				}
+				func.call(g_YYTKInterface->CallBuiltin("variable_instance_get", { instance, "id" }).ToDouble());
 			}
 		}
 	}
@@ -262,19 +290,58 @@ void DatabaseLoader::DBLua::SetGlobal(string varName, sol::object val)
 	GMWrappers::SetGlobal(varName, ObjectToValue(val));
 }
 
-sol::lua_value DatabaseLoader::DBLua::GetVar(double inst, string varName)
+sol::lua_value DatabaseLoader::DBLua::GetVar(lua_State* state, double inst, string varName)
 {
 	RValue val = g_YYTKInterface->CallBuiltin("variable_instance_get", {
 		inst,
 		(string_view)varName });
 
-	return ValueToObject(val);
+	return ValueToObject(state, val);
 }
 
-sol::lua_value DatabaseLoader::DBLua::GetGlobal(string varName)
+sol::lua_value DatabaseLoader::DBLua::GetGlobal(lua_State* state, string varName)
 {
-	return ValueToObject(GMWrappers::GetGlobal(varName));
+	return ValueToObject(state, GMWrappers::GetGlobal(varName));
 }
+
+//TODO: use ds_map_is_list/map to recursively get lists/maps ?
+//circular reference might be problematic
+sol::lua_value DatabaseLoader::DBLua::GetDSMap(lua_State* state, double ds_map) {
+	sol::state_view sview(state);
+
+	if (!g_YYTKInterface->CallBuiltin("ds_exists", {ds_map, 1}).ToBoolean())
+		return sol::lua_value(state, nullptr); // No such map
+
+	sol::table table = sview.create_table();
+	if (g_YYTKInterface->CallBuiltin("ds_map_find_first", {ds_map}).m_Kind == YYTK::VALUE_UNDEFINED) {
+		return table; // the ds map is either empty or it doesn't exist
+	}
+	RValue r_keys = g_YYTKInterface->CallBuiltin("ds_map_keys_to_array", {ds_map});
+	RValue r_values = g_YYTKInterface->CallBuiltin("ds_map_values_to_array", {ds_map});
+	auto keys = r_keys.ToVector();
+	auto values = r_values.ToVector();
+	for (int i = 0; i < keys.size(); i++) {
+		table[ValueToObject(state, keys[i])] = ValueToObject(state, values[i]);
+	}
+	return table;
+}
+
+//TODO: use ds_list_is_list/map to recursively get lists/maps ?
+//circular reference might be problematic
+sol::lua_value DatabaseLoader::DBLua::GetDSList(lua_State* state, double ds_list) {
+	sol::state_view sview(state);
+	if (!g_YYTKInterface->CallBuiltin("ds_exists", {ds_list, 2}).ToBoolean())
+		return sol::lua_value(state, nullptr); // No such list
+
+	sol::table table = sview.create_table();
+
+	size_t list_size = g_YYTKInterface->CallBuiltin("ds_list_size", {ds_list}).ToInt64();
+	for (size_t i = 0; i < list_size; i++) {
+		table[i] = ValueToObject(state, g_YYTKInterface->CallBuiltin("ds_list_find_value", {ds_list, i}));
+	}
+	return table;
+}
+
 
 void DatabaseLoader::DBLua::InitDouble(double inst, string varName, double val)
 {
@@ -560,7 +627,7 @@ Calls a built-in GameMaker function. Returns void.
 @param args a table containing the arguments to pass in
 @return void
 */
-sol::lua_value DatabaseLoader::DBLua::CallFunction(string name, sol::table args)
+sol::lua_value DatabaseLoader::DBLua::CallFunction(lua_State* state, string name, sol::table args)
 {
 	vector<RValue> vals = {};
 
@@ -571,7 +638,7 @@ sol::lua_value DatabaseLoader::DBLua::CallFunction(string name, sol::table args)
 
 	RValue val = g_YYTKInterface->CallBuiltin(name.c_str(), vals);
 
-	return ValueToObject(val);
+	return ValueToObject(state, val);
 }
 
 void DatabaseLoader::DBLua::DrawRect(double x1, double y1, double x2, double y2, bool outline)
@@ -734,26 +801,14 @@ double DatabaseLoader::DBLua::SpawnEnemy(double x, double y, string name)
 						{
 							if (tbl.get<string>("Name") == name)
 							{
-								sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Create"].call(g_YYTKInterface->CallBuiltin("variable_instance_get", { enemy, "id" }).ToDouble());
-								if (!result.valid())
-								{
-									sol::error error = result;
-
-									g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-								}
+								modState.at(stateNum)["all_behaviors"][var]["Create"].call(g_YYTKInterface->CallBuiltin("variable_instance_get", { enemy, "id" }).ToDouble());
 							}
 						}
 						if (tbl.get<string>("DataType") == "cartridge")
 						{
 							if (tbl.get<string>("Name") == name)
 							{
-								sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Create"].call(g_YYTKInterface->CallBuiltin("variable_instance_get", { enemy, "id" }).ToDouble());
-								if (!result.valid())
-								{
-									sol::error error = result;
-
-									g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-								}
+								modState.at(stateNum)["all_behaviors"][var]["Create"].call(g_YYTKInterface->CallBuiltin("variable_instance_get", { enemy, "id" }).ToDouble());
 							}
 						}
 					}
@@ -876,7 +931,7 @@ bool DatabaseLoader::DBLua::CheckCart(double cartid)
 
 void DatabaseLoader::DBLua::AddCallbackTo(double id, sol::protected_function function)
 {
-
+	g_YYTKInterface->PrintWarning("%s : Stub (id) %lf", __func__, id);
 }
 
 /***
@@ -968,19 +1023,19 @@ void DatabaseLoader::DBLua::DrawVertexEnd()
 	g_YYTKInterface->CallBuiltin("draw_primitive_end", {});
 }
 
-sol::table DatabaseLoader::DBLua::DirectionTo(double x1, double y1, double x2, double y2)
+sol::table DatabaseLoader::DBLua::DirectionTo(lua_State* state, double x1, double y1, double x2, double y2)
 {
 	RValue dir = g_YYTKInterface->CallBuiltin("point_direction", {x1, y1, x2, y2});
 
 	RValue x = g_YYTKInterface->CallBuiltin("lengthdir_x", { 1, dir });
 	RValue y = g_YYTKInterface->CallBuiltin("lengthdir_y", { 1, dir });
 
-	return modState[currentState].create_table_with("x", x.ToDouble(), "y", y.ToDouble());
+	return sol::table::create_with(state, "x", x.ToDouble(), "y", y.ToDouble());
 }
 
-sol::table DatabaseLoader::DBLua::EnemyData(string name)
+sol::table DatabaseLoader::DBLua::EnemyData(lua_State* state, string name)
 {
-	return modState[currentState].create_table_with(
+	return sol::table::create_with(state,
 		"DataType", "enemy",
 		"Name", name,
 		"Miniboss", false,
@@ -996,10 +1051,9 @@ sol::table DatabaseLoader::DBLua::EnemyData(string name)
 		"TakeDamage", [](double, double) {});
 }
 
-
-sol::table DatabaseLoader::DBLua::CartridgeData(string name, string shown, string desc)
+sol::table DatabaseLoader::DBLua::CartridgeData(lua_State* state, string name, string shown, string desc)
 {
-	return modState[currentState].create_table_with(
+	return sol::table::create_with(state,
 		"DataType", "cartridge",
 		"Name", name,
 		"ShownName", shown,
@@ -1008,9 +1062,9 @@ sol::table DatabaseLoader::DBLua::CartridgeData(string name, string shown, strin
 }
 
 
-sol::table DatabaseLoader::DBLua::FloorData(string name)
+sol::table DatabaseLoader::DBLua::FloorData(lua_State* state, string name)
 {
-	return modState[currentState].create_table_with(
+	return sol::table::create_with(state,
 		"DataType", "floormap",
 		"Name", name,
 		"Floor", 0,
@@ -1025,9 +1079,9 @@ sol::table DatabaseLoader::DBLua::FloorData(string name)
 }
 
 
-sol::table DatabaseLoader::DBLua::ProjectileData(string name)
+sol::table DatabaseLoader::DBLua::ProjectileData(lua_State* state, string name)
 {
-	return modState[currentState].create_table_with(
+	return sol::table::create_with(state,
 		"DataType", "projectile",
 		"Name", name,
 		"Create", [](double) {},
@@ -1036,9 +1090,9 @@ sol::table DatabaseLoader::DBLua::ProjectileData(string name)
 		"Draw", [](double) {});
 }
 
-sol::table DatabaseLoader::DBLua::GlobalData()
+sol::table DatabaseLoader::DBLua::GlobalData(lua_State* state)
 {
-	return modState[currentState].create_table_with(
+	return sol::table::create_with(state,
 		"DataType", "global",
 		"Step", []() {},
 		"OverrideBoss", []() { return ""; },
@@ -1046,9 +1100,9 @@ sol::table DatabaseLoader::DBLua::GlobalData()
 		"DrawUI", []() {});
 }
 
-sol::table DatabaseLoader::DBLua::PlayerData()
+sol::table DatabaseLoader::DBLua::PlayerData(lua_State* state)
 {
-	return modState[currentState].create_table_with(
+	return sol::table::create_with(state,
 		"DataType", "player",
 		"Step", [](double) {},
 		"TakeDamage", [](double, double) {},
@@ -1058,6 +1112,8 @@ sol::table DatabaseLoader::DBLua::PlayerData()
 void DatabaseLoader::DBLua::AddBestiaryEntry(string name, double race, double mugshot, double sprite, double hp, double score)
 {
 	int id = Files::HashString(name);
+	(void)id;
+	g_YYTKInterface->PrintWarning("%s : Stub (name) %s (race) %lf (mugshot) %lf (sprite) %lf (hp) %lf (score) %lf", __func__ , name.c_str(), race, mugshot, sprite, hp, score);
 }
 
 void DatabaseLoader::DBLua::AddRoomsTo(string sourceName, string destinationName)

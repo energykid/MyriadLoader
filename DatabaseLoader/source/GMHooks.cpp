@@ -118,70 +118,33 @@ RValue& DatabaseLoader::GMHooks::EnemyDamage(IN CInstance* Self, IN CInstance* O
 	double InstanceID = g_YYTKInterface->CallBuiltin("variable_instance_get", { Instance, "id" }).ToDouble();
 
 	RValue objectIndex = g_YYTKInterface->CallBuiltin("variable_instance_get", { Instance, "object_index" }).ToDouble();
-	RValue CustomDataString = "";
 
-	RValue ObjectIndexString = g_YYTKInterface->CallBuiltin("object_get_name", { objectIndex });
-
-	bool is_custom = false;
+	RValue InstanceName = "";
 	if (g_YYTKInterface->CallBuiltin("instance_variable_exists", { Instance, "myr_CustomName" }).ToBoolean())
 	{
-		is_custom = true;
-		CustomDataString = g_YYTKInterface->CallBuiltin("variable_instance_get", { Instance, "myr_CustomName" });
+		InstanceName = g_YYTKInterface->CallBuiltin("variable_instance_get", { Instance, "myr_CustomName" });
+	}
+	else {
+		InstanceName = g_YYTKInterface->CallBuiltin("object_get_name", { objectIndex });
 	}
 
 	double AttackDamage = (Arguments[0])->ToDouble();
 
 	for (int stateNum = 0; stateNum < modState.size(); stateNum++)
 	{
-		if (is_custom)
+		if (modState.at(stateNum)["all_behaviors"])
 		{
-			if (modState.at(stateNum)["all_behaviors"])
+			sol::table count = modState.at(stateNum)["all_behaviors"];
+			for (double var = 0; var < count.size() + 1; var++)
 			{
-				sol::table count = modState.at(stateNum)["all_behaviors"];
-				for (double var = 0; var < count.size() + 1; var++)
+				sol::table tbl = modState.at(stateNum)["all_behaviors"][var];
+				if (modState.at(stateNum)["all_behaviors"][var])
 				{
-					sol::table tbl = modState.at(stateNum)["all_behaviors"][var];
-					if (modState.at(stateNum)["all_behaviors"][var])
+					if (tbl.get<string>("DataType") == "enemy")
 					{
-						if (tbl.get<string>("DataType") == "enemy")
+						if (tbl.get<string>("Name") == InstanceName.ToString() || tbl.get<string>("Name") == "all")
 						{
-							if (tbl.get<string>("Name") == CustomDataString.ToString() || tbl.get<string>("Name") == "all")
-							{
-								sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["TakeDamage"].call(InstanceID, AttackDamage);
-								if (!result.valid())
-								{
-									sol::error error = result;
-
-									g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-		else
-		{
-			if (modState.at(stateNum)["all_behaviors"])
-			{
-				sol::table count = modState.at(stateNum)["all_behaviors"];
-				for (double var = 0; var < count.size() + 1; var++)
-				{
-					sol::table tbl = modState.at(stateNum)["all_behaviors"][var];
-					if (modState.at(stateNum)["all_behaviors"][var])
-					{
-						if (tbl.get<string>("DataType") == "enemy")
-						{
-							if (tbl.get<string>("Name") == ObjectIndexString.ToString() || tbl.get<string>("Name") == "all")
-							{
-								sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["TakeDamage"].call(InstanceID, AttackDamage);
-								if (!result.valid())
-								{
-									sol::error error = result;
-
-									g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-								}
-							}
+							modState.at(stateNum)["all_behaviors"][var]["TakeDamage"].call(InstanceID, AttackDamage);
 						}
 					}
 				}
@@ -217,13 +180,7 @@ RValue& DatabaseLoader::GMHooks::PlayerTakeHit(IN CInstance* Self, IN CInstance*
 
 						if (ImmuneFrames.ToDouble() <= 0)
 						{
-							sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["TakeDamage"].call(InstanceID, AttackDamage);
-							if (!result.valid())
-							{
-								sol::error error = result;
-
-								g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-							}
+							modState.at(stateNum)["all_behaviors"][var]["TakeDamage"].call(InstanceID, AttackDamage);
 						}
 					}
 				}
@@ -241,42 +198,9 @@ RValue& DatabaseLoader::GMHooks::ReloadAllMods(IN CInstance* Self, IN CInstance*
 	RValue& return_value = original_function(Self, Other, Result, ArgumentCount, Arguments);
 
 	UnloadMods();
+	LoadMods();
 
-	dl_lua = GetModState();
-
-	dl_lua["all_behaviors"] = dl_lua.create_table();
-
-	string dir = Files::GetModsDirectory();
-	string savedir = Files::GetModSavesDirectory();
-	string rooms = Files::GetSteamDirectory() + "rooms/";
-	string roomsBackup = Files::GetSteamDirectory() + "rooms/backup/";
-
-	Files::MakeDirectory(dir);
-	Files::MakeDirectory(savedir);
-	Files::MakeDirectory(roomsBackup);
-
-	vector<filesystem::path> mods = Files::GetImmediateSubfolders(dir);
-
-	for (size_t i = 0; i < mods.size(); i++)
-	{
-		modState.push_back(GetModState());
-
-		currentState = i;
-
-		modState[currentState].clear_package_loaders();
-		modState[currentState].add_package_loader(LoadFileRequire);
-
-		modState[currentState]["all_behaviors"] = modState[currentState].create_table();
-
-		if (std::filesystem::exists(mods[i].string() + "/main.lua"))
-		{
-			modState[currentState].script_file(mods[i].string() + "/main.lua");
-
-			modState[currentState]["mod_load"].call();
-		}
-
-		g_YYTKInterface->Print(CM_LIGHTBLUE, "[Myriad Loader] Loaded mod " + mods[i].filename().string());
-	}
+	return return_value;
 }
 
 RValue& DatabaseLoader::GMHooks::SpawnRoomObject(IN CInstance* Self, IN CInstance* Other, OUT RValue& Result, IN int ArgumentCount, IN RValue** Arguments)
@@ -444,13 +368,12 @@ void DatabaseLoader::GMHooks::FloorData(FWCodeEvent& FunctionContext)
 
 		RValue objectIndex = g_YYTKInterface->CallBuiltin("variable_instance_get", { Instance, "object_index" });
 
-		string CustomDataString = "";
-
-		bool is_custom = false;
+		string InstanceName = "";
 		if (g_YYTKInterface->CallBuiltin("variable_instance_exists", { Instance, "myr_CustomName" }).ToBoolean())
 		{
-			is_custom = true;
-			CustomDataString = g_YYTKInterface->CallBuiltin("variable_instance_get", { Instance, "myr_CustomName" }).ToString();
+			InstanceName = g_YYTKInterface->CallBuiltin("variable_instance_get", { Instance, "myr_CustomName" }).ToString();
+		} else {
+			InstanceName = g_YYTKInterface->CallBuiltin("object_get_name", { objectIndex }).ToString();
 		}
 
 		RValue floordsmap = g_YYTKInterface->CallBuiltin("ds_map_create", {});
@@ -528,13 +451,7 @@ void DatabaseLoader::GMHooks::FloorData(FWCodeEvent& FunctionContext)
 							{
 
 								sol::protected_function_result result = stateNum["all_behaviors"][var]["ShouldForceFloor"].call();
-								if (!result.valid())
-								{
-									sol::error error = result;
-
-									g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-								}
-								else if (result.get<bool>())
+								if (result.valid() && result.get<bool>())
 								{
 									shouldQueueCustom = true;
 									sol::table tbl = stateNum["all_behaviors"][var];
@@ -600,7 +517,7 @@ void DatabaseLoader::GMHooks::FloorData(FWCodeEvent& FunctionContext)
 							}
 
 						}
-						if ((string)Code->GetName() == (string)"gml_Object_obj_floor_Create_0");
+						if ((string)Code->GetName() == (string)"gml_Object_obj_floor_Create_0")
 						{
 							RValue roomAsset = g_YYTKInterface->CallBuiltin("asset_get_index", { "obj_floor" });
 							double allRooms = g_YYTKInterface->CallBuiltin("instance_number", { roomAsset }).ToDouble() - 1;
@@ -619,71 +536,64 @@ void DatabaseLoader::GMHooks::FloorData(FWCodeEvent& FunctionContext)
 				}
 
 			}
-			if (is_custom)
+
+			if (stateNum["all_behaviors"])
 			{
-				if (stateNum["all_behaviors"])
+				sol::table count = stateNum["all_behaviors"];
+				for (double var = 0; var < count.size() + 1; var++)
 				{
-					sol::table count = stateNum["all_behaviors"];
-					for (double var = 0; var < count.size() + 1; var++)
+					sol::table tbl = stateNum["all_behaviors"][var];
+					if (stateNum["all_behaviors"][var])
 					{
-						sol::table tbl = stateNum["all_behaviors"][var];
-						if (stateNum["all_behaviors"][var])
+						if (tbl.get<string>("DataType") == "floormap")
 						{
-							if (tbl.get<string>("Name") == CustomDataString || tbl.get<string>("Name") == "all")
+							if (tbl.get<string>("Name") == InstanceName || tbl.get<string>("Name") == "all")
 							{
-								if (tbl.get<string>("DataType") == "floormap")
+								if ((string)Code->GetName() == (string)"gml_Object_obj_room_Create_0")
 								{
-									if ((string)Code->GetName() == (string)"gml_Object_obj_room_Create_0")
-									{
-										sol::protected_function_result result = stateNum["all_behaviors"][var]["Create"].call(InstanceID);
-										if (!result.valid())
-										{
-											sol::error error = result;
-
-											g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-										}
-									}
-
+									stateNum["all_behaviors"][var]["Create"].call(InstanceID);
 								}
 							}
 						}
 					}
 				}
 			}
-			else
-			{
+		}
+	}
+}
 
-				if (stateNum["all_behaviors"])
+static void SpawnBossLogic(FWCodeEvent& FunctionContext, CCode* Code) {
+	CInstance* Self = std::get<0>(FunctionContext.Arguments());
+	if ((string)Code->GetName() == (string)"gml_Object_obj_beacon_Other_25")
+	{
+		bool shouldSpawnCustom = false;
+		string customBossName = "";
+		for (auto& mod : modState) {
+			for (auto key_behavior : mod.get<sol::table>("all_behaviors")) {
+				auto behavior = (sol::table)key_behavior.second;
+				if (behavior["Boss"] == true)
 				{
-					sol::table count = stateNum["all_behaviors"];
-					for (double var = 0; var < count.size() + 1; var++)
+					sol::protected_function_result result = behavior["ShouldForceBoss"].call();
+					if (result.valid() && result.get<bool>())
 					{
-						sol::table tbl = stateNum["all_behaviors"][var];
-						if (stateNum["all_behaviors"][var])
-						{
-							if (tbl.get<string>("DataType") == "floormap")
-							{
-								if (tbl.get<string>("Name") == g_YYTKInterface->CallBuiltin("object_get_name", { objectIndex }).ToString()
-									|| tbl.get<string>("Name") == "all")
-								{
-									if ((string)Code->GetName() == (string)"gml_Object_obj_room_Create_0")
-									{
-										sol::protected_function_result result = stateNum["all_behaviors"][var]["Create"].call(InstanceID);
-										g_YYTKInterface->PrintWarning("result");
-										if (!result.valid())
-										{
-											sol::error error = result;
-
-											g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-										}
-									}
-								}
-							}
-						}
+						shouldSpawnCustom = true;
+						customBossName = behavior.get<string>("Name");
 					}
 				}
 			}
-			
+		}
+
+		if (shouldSpawnCustom)
+		{
+			//GMWrappers::CallGameScript("gml_Script_music_do", { g_YYTKInterface->CallBuiltin("asset_get_index", {"mus_silencio"}) });
+			g_YYTKInterface->CallBuiltin("variable_instance_set", { Self, "getboss", g_YYTKInterface->CallBuiltin("asset_get_index", {"obj_boss_intro_template"}) });
+			FunctionContext.Call();
+			RValue intro = g_YYTKInterface->CallBuiltin("instance_find", { g_YYTKInterface->CallBuiltin("asset_get_index", {"obj_boss_intro_template"}), 0 });
+
+			g_YYTKInterface->CallBuiltin("variable_instance_set", { intro, "myr_CustomName", (string_view)customBossName });
+		}
+		else {
+			FunctionContext.Call();
 		}
 	}
 }
@@ -734,7 +644,6 @@ void DatabaseLoader::GMHooks::EnemyData(FWCodeEvent& FunctionContext)
 
 		RValue objectIndex = g_YYTKInterface->CallBuiltin("variable_instance_get", { Instance, "object_index" });
 
-		string CustomDataString = "";
 
 		for (size_t stateNum = 0; stateNum < modState.size(); stateNum++)
 		{
@@ -759,12 +668,16 @@ void DatabaseLoader::GMHooks::EnemyData(FWCodeEvent& FunctionContext)
 			}
 		}
 
+		string InstanceName = "";
 		bool is_custom = false;
 		if (g_YYTKInterface->CallBuiltin("variable_instance_exists", { Instance, "myr_CustomName" }).ToBoolean())
 		{
 			is_custom = true;
-			CustomDataString = g_YYTKInterface->CallBuiltin("variable_instance_get", { Instance, "myr_CustomName" }).ToString();
+			InstanceName = g_YYTKInterface->CallBuiltin("variable_instance_get", { Instance, "myr_CustomName" }).ToString();
+		} else {
+			InstanceName = g_YYTKInterface->CallBuiltin("object_get_name", { objectIndex }).ToString();
 		}
+		SpawnBossLogic(FunctionContext, Code);
 
 		for (int stateNum = 0; stateNum < modState.size(); stateNum++)
 		{
@@ -780,27 +693,15 @@ void DatabaseLoader::GMHooks::EnemyData(FWCodeEvent& FunctionContext)
 							// (run exclusively from obj_boss_intro_template)
 							if ((string)Code->GetName() == (string)"gml_Object_obj_boss_intro_template_Draw_0")
 							{
-								if (tbl.get<string>("Name") == CustomDataString)
+								if (tbl.get<string>("Name") == InstanceName)
 								{
 									g_YYTKInterface->CallBuiltin("variable_instance_set", { InstanceID, "timer", 0 });
 									g_YYTKInterface->CallBuiltin("variable_instance_set", { InstanceID, "depth", 100000 });
-									sol::protected_function_result result2 = modState.at(stateNum)["all_behaviors"][var]["BossIntro"].call(InstanceID);
-									if (!result2.valid())
-									{
-										sol::error error = result2;
-
-										g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-									}
+									modState.at(stateNum)["all_behaviors"][var]["BossIntro"].call(InstanceID);
 									g_YYTKInterface->CallBuiltin("gpu_set_zwriteenable", { true });
 									g_YYTKInterface->CallBuiltin("gpu_set_ztestenable", { true });
 									g_YYTKInterface->CallBuiltin("gpu_set_depth", { 100000 });
-									sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["BossBackground"].call(InstanceID);
-									if (!result.valid())
-									{
-										sol::error error = result;
-
-										g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-									}
+									modState.at(stateNum)["all_behaviors"][var]["BossBackground"].call(InstanceID);
 									if (g_YYTKInterface->CallBuiltin("instance_exists", { g_YYTKInterface->CallBuiltin("asset_get_index", {"obj_boss_template"}) }).ToBoolean())
 									{
 										g_YYTKInterface->CallBuiltin("variable_instance_set", { InstanceID, "myr_bossActive", true });
@@ -812,122 +713,50 @@ void DatabaseLoader::GMHooks::EnemyData(FWCodeEvent& FunctionContext)
 								}
 							}
 
-							if ((string)Code->GetName() == (string)"gml_Object_obj_beacon_Other_25")
-							{
-								static bool shouldSpawnCustom = false;
-								static string customBossName = "";
-								if (!FunctionContext.CalledOriginal())
-								{
-									if (modState.at(stateNum)["all_behaviors"][var]["Boss"] == true)
-									{
-										sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["ShouldForceBoss"].call();
-										if (!result.valid())
-										{
-											sol::error error = result;
-
-											g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-										}
-										else if (result.get<bool>())
-										{
-											shouldSpawnCustom = true;
-											sol::table tbl = modState.at(stateNum)["all_behaviors"][var];
-											customBossName = tbl.get<string>("Name");
-										}
-									}
-								}
-
-								if (shouldSpawnCustom)
-								{
-									//GMWrappers::CallGameScript("gml_Script_music_do", { g_YYTKInterface->CallBuiltin("asset_get_index", {"mus_silencio"}) });
-									g_YYTKInterface->CallBuiltin("variable_instance_set", { Self, "getboss", g_YYTKInterface->CallBuiltin("asset_get_index", {"obj_boss_intro_template"}) });
-								}
-
-								FunctionContext.Call();
-
-								if (FunctionContext.CalledOriginal())
-								{
-									if (shouldSpawnCustom)
-									{
-										RValue intro = g_YYTKInterface->CallBuiltin("instance_find", { g_YYTKInterface->CallBuiltin("asset_get_index", {"obj_boss_intro_template"}), 0 });
-
-										g_YYTKInterface->CallBuiltin("variable_instance_set", { intro, "myr_CustomName", (string_view)customBossName });
-									}
-								}
-							}
 						}
 				}
 			}
-			if (is_custom)
+			if (modState.at(stateNum)["all_behaviors"])
 			{
-				if (modState.at(stateNum)["all_behaviors"])
+				sol::table count = modState.at(stateNum)["all_behaviors"];
+				for (double var = 0; var < count.size() + 1; var++)
 				{
-					sol::table count = modState.at(stateNum)["all_behaviors"];
-					for (double var = 0; var < count.size() + 1; var++)
+					sol::table tbl = modState.at(stateNum)["all_behaviors"][var];
+					if (modState.at(stateNum)["all_behaviors"][var])
 					{
-						sol::table tbl = modState.at(stateNum)["all_behaviors"][var];
-						if (modState.at(stateNum)["all_behaviors"][var])
+						if (tbl.get<string>("Name") == InstanceName || tbl.get<string>("Name") == "all")
 						{
-							if (tbl.get<string>("Name") == CustomDataString || tbl.get<string>("Name") == "all")
+							// Enemy scripts
+							if (tbl.get<string>("DataType") == "enemy")
 							{
-								// Enemy scripts
-								if (tbl.get<string>("DataType") == "enemy")
+								// Create script
+								if ((string)Code->GetName() == (string)"gml_Object_obj_enemy_Create_0")
 								{
-									// Create script
-									if ((string)Code->GetName() == (string)"gml_Object_obj_enemy_Create_0")
-									{
-										sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Create"].call(InstanceID);
-										if (!result.valid())
-										{
-											sol::error error = result;
-
-											g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-										}
-									}
-									// Destroy script
-									if ((string)Code->GetName() == (string)"gml_Object_obj_enemy_Destroy_0")
-									{
-										sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Destroy"].call(InstanceID);
-										if (!result.valid())
-										{
-											sol::error error = result;
-
-											g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-										}
-									}
-									// Draw script
-									if ((string)Code->GetName() == (string)"gml_Object_obj_enemy_Draw_0")
-									{
-										sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Draw"].call(InstanceID);
-										if (!result.valid())
-										{
-											sol::error error = result;
-
-											g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-										}
-									}
+									modState.at(stateNum)["all_behaviors"][var]["Create"].call(InstanceID);
+								}
+								// Destroy script
+								if ((string)Code->GetName() == (string)"gml_Object_obj_enemy_Destroy_0")
+								{
+									modState.at(stateNum)["all_behaviors"][var]["Destroy"].call(InstanceID);
+								}
+								// Draw script
+								if ((string)Code->GetName() == (string)"gml_Object_obj_enemy_Draw_0")
+								{
+									modState.at(stateNum)["all_behaviors"][var]["Draw"].call(InstanceID);
+								}
+								if (is_custom) //Why ? not sure, maybe someone forgot to update the code when it was duplicated, keeping the behavior to be safe
+								{
 									// Step script
 									if ((string)Code->GetName() == (string)"gml_Object_obj_swarmer_Step_0")
 									{
-										sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Step"].call(InstanceID);
-										if (!result.valid())
-										{
-											sol::error error = result;
-
-											g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-										}
+										modState.at(stateNum)["all_behaviors"][var]["Step"].call(InstanceID);
 									}
 									// Miniboss step script
 									if ((string)Code->GetName() == (string)"gml_Object_obj_miniboss_template_Step_0")
 									{
 										if (tbl.get<bool>("Miniboss") == true)
 										{
-											sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Step"].call(InstanceID);
-											if (!result.valid())
-											{
-												sol::error error = result;
-
-												g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-											}
+											modState.at(stateNum)["all_behaviors"][var]["Step"].call(InstanceID);
 										}
 									}
 									// Miniboss draw script
@@ -935,13 +764,7 @@ void DatabaseLoader::GMHooks::EnemyData(FWCodeEvent& FunctionContext)
 									{
 										if (tbl.get<bool>("Miniboss") == true)
 										{
-											sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Draw"].call(InstanceID);
-											if (!result.valid())
-											{
-												sol::error error = result;
-
-												g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-											}
+											modState.at(stateNum)["all_behaviors"][var]["Draw"].call(InstanceID);
 										}
 									}
 									// Boss step script
@@ -949,13 +772,7 @@ void DatabaseLoader::GMHooks::EnemyData(FWCodeEvent& FunctionContext)
 									{
 										if (tbl.get<bool>("Boss") == true)
 										{
-											sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Step"].call(InstanceID);
-											if (!result.valid())
-											{
-												sol::error error = result;
-
-												g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-											}
+											modState.at(stateNum)["all_behaviors"][var]["Step"].call(InstanceID);
 										}
 									}
 									// Boss draw script
@@ -963,105 +780,7 @@ void DatabaseLoader::GMHooks::EnemyData(FWCodeEvent& FunctionContext)
 									{
 										if (tbl.get<bool>("Boss") == true)
 										{
-											sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Draw"].call(InstanceID);
-											if (!result.valid())
-											{
-												sol::error error = result;
-
-												g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-											}
-										}
-									}
-								}
-								// Projectile scripts
-								if (tbl.get<string>("DataType") == "projectile")
-								{
-									// Create script
-									if ((string)Code->GetName() == (string)"gml_Object_obj_bullet_type_Create_0")
-									{
-										sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Create"].call(InstanceID);
-										if (!result.valid())
-										{
-											sol::error error = result;
-
-											g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-										}
-									}
-									// Step script
-									if ((string)Code->GetName() == (string)"gml_Object_obj_bullet_type_Step_0")
-									{
-										sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Step"].call(InstanceID);
-										if (!result.valid())
-										{
-											sol::error error = result;
-
-											g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-										}
-									}
-									// Collide script
-									if ((string)Code->GetName() == (string)"gml_Object_obj_bullet_type_Collision_obj_floor")
-									{
-										sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["CollideWith"].call(InstanceID, OtherInstanceID);
-										if (!result.valid())
-										{
-											sol::error error = result;
-
-											g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-			else
-			{
-				if (modState.at(stateNum)["all_behaviors"])
-				{
-					sol::table count = modState.at(stateNum)["all_behaviors"];
-					for (double var = 0; var < count.size() + 1; var++)
-					{
-						sol::table tbl = modState.at(stateNum)["all_behaviors"][var];
-						if (modState.at(stateNum)["all_behaviors"][var])
-						{
-							// Enemy scripts
-							if (tbl.get<string>("DataType") == "enemy")
-							{
-								if (tbl.get<string>("Name") == g_YYTKInterface->CallBuiltin("object_get_name", { objectIndex }).ToString()
-									|| tbl.get<string>("Name") == "all")
-								{
-									// Create script
-									if ((string)Code->GetName() == (string)"gml_Object_obj_enemy_Create_0")
-									{
-										sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Create"].call(InstanceID);
-										if (!result.valid())
-										{
-											sol::error error = result;
-
-											g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-										}
-									}
-									// Destroy script
-									if ((string)Code->GetName() == (string)"gml_Object_obj_enemy_Destroy_0")
-									{
-										sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Destroy"].call(InstanceID);
-										if (!result.valid())
-										{
-											sol::error error = result;
-
-											g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-										}
-									}
-									// Draw script
-									if ((string)Code->GetName() == (string)"gml_Object_obj_enemy_Draw_0")
-									{
-										sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Draw"].call(InstanceID);
-										if (!result.valid())
-										{
-											sol::error error = result;
-
-											g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
+											modState.at(stateNum)["all_behaviors"][var]["Draw"].call(InstanceID);
 										}
 									}
 								}
@@ -1072,35 +791,17 @@ void DatabaseLoader::GMHooks::EnemyData(FWCodeEvent& FunctionContext)
 								// Create script
 								if ((string)Code->GetName() == (string)"gml_Object_obj_bullet_type_Create_0")
 								{
-									sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Create"].call(InstanceID);
-									if (!result.valid())
-									{
-										sol::error error = result;
-
-										g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-									}
+									modState.at(stateNum)["all_behaviors"][var]["Create"].call(InstanceID);
 								}
 								// Step script
 								if ((string)Code->GetName() == (string)"gml_Object_obj_bullet_type_Step_0")
 								{
-									sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Step"].call(InstanceID);
-									if (!result.valid())
-									{
-										sol::error error = result;
-
-										g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-									}
+									modState.at(stateNum)["all_behaviors"][var]["Step"].call(InstanceID);
 								}
 								// Collide script
 								if ((string)Code->GetName() == (string)"gml_Object_obj_bullet_type_Collision_obj_floor")
 								{
-									sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Collide"].call(InstanceID, OtherInstanceID);
-									if (!result.valid())
-									{
-										sol::error error = result;
-
-										g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-									}
+									modState.at(stateNum)["all_behaviors"][var]["CollideWith"].call(InstanceID, OtherInstanceID);
 								}
 							}
 							// Global scripts
@@ -1109,24 +810,12 @@ void DatabaseLoader::GMHooks::EnemyData(FWCodeEvent& FunctionContext)
 								// DrawUI script
 								if ((string)Code->GetName() == (string)"gml_Object_obj_view_Draw_73")
 								{
-									sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["DrawUI"].call();
-									if (!result.valid())
-									{
-										sol::error error = result;
-
-										g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-									}
+									modState.at(stateNum)["all_behaviors"][var]["DrawUI"].call();
 								}
 								// Draw script
 								if ((string)Code->GetName() == (string)"gml_Object_obj_player_Draw_0")
 								{
-									sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Draw"].call();
-									if (!result.valid())
-									{
-										sol::error error = result;
-
-										g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-									}
+									modState.at(stateNum)["all_behaviors"][var]["Draw"].call();
 								}
 							}
 						}
@@ -1166,74 +855,41 @@ void DatabaseLoader::GMHooks::CartridgeData(FWCodeEvent& FunctionContext) {
 
 		RValue objectIndex = g_YYTKInterface->CallBuiltin("variable_instance_get", { Instance, "object_index" });
 
-		string CustomDataString = "";
+		string InstanceName = "";
+
 
 		bool is_custom = false;
 		if (g_YYTKInterface->CallBuiltin("variable_instance_exists", { Instance, "myr_CustomName" }).ToBoolean())
 		{
 			is_custom = true;
-			CustomDataString = g_YYTKInterface->CallBuiltin("variable_instance_get", { Instance, "myr_CustomName" }).ToString();
+			InstanceName = g_YYTKInterface->CallBuiltin("variable_instance_get", { Instance, "myr_CustomName" }).ToString();
+		} else {
+			InstanceName = g_YYTKInterface->CallBuiltin("object_get_name", { objectIndex }).ToString();
 		}
 
 		for (int stateNum = 0; stateNum < modState.size(); stateNum++)
 		{
 			sol::table count = modState.at(stateNum)["all_behaviors"];
 
-			if (is_custom)
+			if (modState.at(stateNum)["all_behaviors"])
 			{
-				if (modState.at(stateNum)["all_behaviors"])
+				sol::table count = modState.at(stateNum)["all_behaviors"];
+				for (double var = 0; var < count.size() + 1; var++)
 				{
-					sol::table count = modState.at(stateNum)["all_behaviors"];
-					for (double var = 0; var < count.size() + 1; var++)
-					{
+					if (is_custom) { // this does not look right, the name of the cart should be pushed when it is registered not on every frame !
 						g_YYTKInterface->CallBuiltin("array_push", { GMWrappers::GetGlobal("cart_name"), modState.at(stateNum)["all_behaviors"][var]["ShownName"] });
 						g_YYTKInterface->CallBuiltin("array_push", { GMWrappers::GetGlobal("cart_desc"), modState.at(stateNum)["all_behaviors"][var]["Description"] });
-						sol::table tbl = modState.at(stateNum)["all_behaviors"][var];
-						if (modState.at(stateNum)["all_behaviors"][var])
-						{
-							if (tbl.get<string>("Name") == CustomDataString || tbl.get<string>("Name") == "all")
-							{
-								if (tbl.get<string>("DataType") == "cartridge")
-								{
-									if ((string)Code->GetName() == (string)"gml_Object_obj_cartridge_Create_0")
-									{
-										sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Create"].call(InstanceID);
-										if (!result.valid())
-										{
-											sol::error error = result;
-											g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-										}
-									}
-								}
-							}
-						}
 					}
-				}
-			}
-			else
-			{
-				if (modState.at(stateNum)["all_behaviors"])
-				{
-					sol::table count = modState.at(stateNum)["all_behaviors"];
-					for (double var = 0; var < count.size() + 1; var++)
+					sol::table tbl = modState.at(stateNum)["all_behaviors"][var];
+					if (modState.at(stateNum)["all_behaviors"][var])
 					{
-						sol::table tbl = modState.at(stateNum)["all_behaviors"][var];
-						if (modState.at(stateNum)["all_behaviors"][var])
+						if (tbl.get<string>("Name") == InstanceName|| tbl.get<string>("Name") == "all")
 						{
-							if (tbl.get<string>("Name") == g_YYTKInterface->CallBuiltin("object_get_name", { objectIndex }).ToString()
-								|| tbl.get<string>("Name") == "all")
+							if (tbl.get<string>("DataType") == "cartridge")
 							{
-								if (tbl.get<string>("DataType") == "cartridge")
+								if ((string)Code->GetName() == (string)"gml_Object_obj_cartridge_Create_0")
 								{
-									if ((string)Code->GetName() == (string)"gml_Object_obj_cartridge_Create_0")
-									{
-										sol::protected_function_result result = modState.at(stateNum)["all_behaviors"][var]["Create"].call(InstanceID);
-										if (!result.valid())
-										{
-											sol::error error = result;
-											g_YYTKInterface->PrintWarning("LUA ERROR: " + (string)error.what());
-										}
-									}
+									modState.at(stateNum)["all_behaviors"][var]["Create"].call(InstanceID);
 								}
 							}
 						}

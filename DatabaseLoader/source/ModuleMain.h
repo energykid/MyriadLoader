@@ -12,9 +12,9 @@ namespace DatabaseLoader
 	inline int behaviorCount = 0;
 	inline int currentState = 0;
 	inline bool loadingMods = true;
-	inline bool firstLoad = true;
 	void UnloadMods();
-	sol::state GetModState();
+	void LoadMods();
+	sol::state MakeModState();
 	int LoadFileRequire(lua_State* L);
 	class ModuleMain
 	{

@@ -49,13 +49,12 @@ string GetUserDirectory() {
 string bossListNum;
 RValue bossListCopy;
 
-
-
-static void RegisterData(sol::table data)
+static void RegisterData(lua_State* state, sol::table data)
 {
-	sol::table tbl = modState[currentState]["all_behaviors"];
+	sol::state_view sview(state);
+	sol::table tbl = sview["all_behaviors"];
 
-	modState[currentState]["all_behaviors"][tbl.size() + 1] = data;
+	tbl[tbl.size() + 1] = data;
 
 	RValue enemytype = g_YYTKInterface->CallBuiltin("asset_get_index", { (string_view)data.get<string>("Name") });
 
@@ -180,11 +179,7 @@ static void RegisterData(sol::table data)
 
 void DatabaseLoader::UnloadMods()
 {
-	string dir = Files::GetModsDirectory();
-
-	vector<filesystem::path> mods = Files::GetImmediateSubfolders(dir);
-
-	for (size_t i = 0; i < mods.size(); i++) 
+	for (size_t i = 0; i < modState.size(); i++)
 	{
 		currentState = i;
 
@@ -192,7 +187,7 @@ void DatabaseLoader::UnloadMods()
 
 		//lua_close(modState[currentState]);
 
-		g_YYTKInterface->Print(CM_LIGHTBLUE, "[Myriad Loader] Unloaded mod " + mods[i].filename().string());
+		g_YYTKInterface->Print(CM_LIGHTBLUE, "[Myriad Loader] Unloaded mod " + modState[currentState]["mod_name"].get<string>());
 	}
 
 	if (!bossListNum.empty())
@@ -201,6 +196,7 @@ void DatabaseLoader::UnloadMods()
 	}
 
 
+	roomFiles.clear();
 	customEnemyNames.clear();
 	customMinibossNames.clear();
 	customBossNames.clear();
@@ -209,9 +205,23 @@ void DatabaseLoader::UnloadMods()
 	modState.clear();
 }
 
-sol::state DatabaseLoader::GetModState()
+// Helper to bind the state_ptr and pass functions to lua
+// Sol is unable to properly examine the result std::bind front
+// but it can examine this
+template <typename Ret, typename... Args, typename BoundArg>
+auto bind_one(Ret(*func)(BoundArg, Args...), BoundArg bound) {
+	return std::function<Ret(Args...)>(
+		[=](Args... args) {
+			return func(bound, args...);
+		}
+	);
+}
+
+sol::state DatabaseLoader::MakeModState()
 {
 	sol::state inState;
+
+	lua_State* const state_ptr = inState.lua_state();
 
 	inState.open_libraries(sol::lib::base, sol::lib::package, sol::lib::table, sol::lib::math, sol::lib::string);
 
@@ -235,14 +245,14 @@ sol::state DatabaseLoader::GetModState()
 	inState["screen_center_x"] = 0;
 	inState["screen_center_y"] = 0;
 
-	inState["enemy_data"] = DBLua::EnemyData;
-	inState["cartridge_data"] = DBLua::CartridgeData;
-	inState["projectile_data"] = DBLua::ProjectileData;
-	inState["global_data"] = DBLua::GlobalData;
-	inState["player_data"] = DBLua::PlayerData;
-	inState["custom_floor"] = DBLua::FloorData;
+	inState["enemy_data"] = bind_one(DBLua::EnemyData, state_ptr);
+	inState["cartridge_data"] = bind_one(DBLua::CartridgeData, state_ptr);
+	inState["projectile_data"] = bind_one(DBLua::ProjectileData, state_ptr);
+	inState["global_data"] = bind_one(DBLua::GlobalData, state_ptr);
+	inState["player_data"] = bind_one(DBLua::PlayerData, state_ptr);
+	inState["custom_floor"] = bind_one(DBLua::FloorData, state_ptr);
 
-	inState["register_data"] = RegisterData;
+	inState["register_data"] = bind_one(RegisterData, state_ptr);
 
 	inState["spawn_particle"] = DBLua::SpawnParticle;
 
@@ -250,13 +260,13 @@ sol::state DatabaseLoader::GetModState()
 
 	inState["set_var"] = DBLua::SetVar;
 
-	inState["get_var"] = DBLua::GetVar;
+	inState["get_var"] = bind_one(DBLua::GetVar, state_ptr);
 
 	inState["init_global"] = DBLua::InitGlobal;
 
 	inState["set_global"] = DBLua::SetGlobal;
 
-	inState["get_global"] = DBLua::GetGlobal;
+	inState["get_global"] = bind_one(DBLua::GetGlobal, state_ptr);
 
 	inState["init_number"] = DBLua::InitVar;
 
@@ -270,11 +280,15 @@ sol::state DatabaseLoader::GetModState()
 
 	inState["set_string"] = DBLua::SetVar;
 
-	inState["get_number"] = DBLua::GetVar;
+	inState["get_number"] = bind_one(DBLua::GetVar, state_ptr);
 
-	inState["get_bool"] = DBLua::GetVar;
+	inState["get_bool"] = bind_one(DBLua::GetVar, state_ptr);
 
-	inState["get_string"] = DBLua::GetVar;
+	inState["get_string"] = bind_one(DBLua::GetVar, state_ptr);
+
+	inState["get_ds_map"] = bind_one(DBLua::GetDSMap, state_ptr);
+
+	inState["get_ds_list"] = bind_one(DBLua::GetDSList, state_ptr);
 
 	inState["custom_sprite"] = DBLua::GetCustomSprite;
 
@@ -286,7 +300,7 @@ sol::state DatabaseLoader::GetModState()
 
 	inState["get_asset"] = DBLua::GetAsset;
 
-	inState["call_function"] = DBLua::CallFunction;
+	inState["call_function"] = bind_one(DBLua::CallFunction, state_ptr);
 
 	inState["call_game_function"] = DBLua::CallGameFunction;
 
@@ -348,10 +362,37 @@ sol::state DatabaseLoader::GetModState()
 
 	inState["check_cart"] = DBLua::CheckCart;
 
+	inState["error_handler"] = [state_ptr](std::string err) {
+		g_YYTKInterface->PrintWarning("An Error occured : %s", err.c_str());
+		g_YYTKInterface->PrintWarning("Traceback");
+
+		lua_Debug dbg_info;
+		for (int level = 1;lua_getstack(state_ptr, level, &dbg_info);level++) {
+			lua_getinfo(state_ptr, "nSl", &dbg_info);
+			std::string source = dbg_info.source;
+			if (source[0] == '@') {
+				auto pos = source.find("Mods");
+				if (pos != std::string::npos)
+					source.erase(0, pos + 4);
+				g_YYTKInterface->PrintWarning("at %s:%d", source.c_str(), dbg_info.currentline);
+			} else {
+				g_YYTKInterface->PrintWarning("builtin");
+			}
+			if (dbg_info.name == nullptr) {
+				dbg_info.name = "EntryPoint";
+			}
+			g_YYTKInterface->PrintWarning("    in %s", dbg_info.name);
+		}
+
+		return err;
+	};
+
+	sol::protected_function::set_default_handler(inState["error_handler"]);
+
 	return inState;
 }
 
-void UnloadRoomFiles()
+static void RestoreRoomFiles()
 {
 	for (size_t i = 0; i < roomFiles.size(); i++)
 	{
@@ -548,43 +589,49 @@ BOOL WINAPI WriteFileHook(
 	return g_WriteFileTrampoline(File, Buffer, NumberOfBytesToWrite, NumberOfBytesWritten, OverlapInformation);
 }
 
-void LoadMods(AurieModule* Module)
+void DatabaseLoader::LoadMods()
 {
-	dl_lua = GetModState();
-
-	dl_lua["all_behaviors"] = dl_lua.create_table();
+	loadingMods = true;
 
 	string dir = Files::GetModsDirectory();
 	string savedir = Files::GetModSavesDirectory();
 	string rooms = Files::GetSteamDirectory() + "rooms/";
 	string roomsBackup = Files::GetSteamDirectory() + "rooms/backup/";
 
-	if (firstLoad)
-	{
-		Files::MakeDirectory(dir);
-		Files::MakeDirectory(savedir);
-		Files::MakeDirectory(roomsBackup);
-	}
+	Files::MakeDirectory(dir);
+	Files::MakeDirectory(savedir);
+	Files::MakeDirectory(roomsBackup);
 
 	vector<filesystem::path> mods = Files::GetImmediateSubfolders(dir);
 
 	for (size_t i = 0; i < mods.size(); i++)
 	{
-		modState.push_back(GetModState());
+		auto state = MakeModState();
 
 		currentState = i;
 
-		modState[currentState].clear_package_loaders();
-		modState[currentState].add_package_loader(LoadFileRequire);
+		state.clear_package_loaders();
+		state.add_package_loader(LoadFileRequire);
 
-		modState[currentState]["all_behaviors"] = modState[currentState].create_table();
+		// We should prevent users from overriding these
+		state["all_behaviors"] = state.create_table();
+		state["mod_name"] = mods[i].filename().string();
 
 		if (std::filesystem::exists(mods[i].string() + "/main.lua"))
 		{
-			modState[currentState].script_file(mods[i].string() + "/main.lua");
+			sol::protected_function_result pfr = state.safe_script_file(mods[i].string() + "/main.lua", [&](lua_State* state, sol::protected_function_result pfr) {
+				sol::error err = pfr;
+				g_YYTKInterface->PrintWarning("Error while loading mod %s : %s", mods[i].filename().string().c_str(), err.what());
+				return pfr;
+			});
+			if (!pfr.valid())
+				continue;
 
-			modState[currentState]["mod_load"].call();
+			if (! state["mod_load"].call().valid() )
+				continue;
 		}
+
+		modState.push_back(std::move(state));
 
 		g_YYTKInterface->Print(CM_LIGHTBLUE, "[Myriad Loader] Loaded mod " + mods[i].filename().string());
 	}
@@ -593,133 +640,6 @@ void LoadMods(AurieModule* Module)
 	{
 		Files::CopyFileTo(roomFiles.at(i).destinationName, roomFiles.at(i).backupName);
 		Files::AddRoomsToFile(roomFiles.at(i).sourceName, roomFiles.at(i).destinationName);
-	}
-
-	if (firstLoad)
-	{
-		yytk_interface->CreateCallback(
-			Module,
-			YYTK::EVENT_OBJECT_CALL,
-			GMHooks::EnemyData,
-			0);
-
-		yytk_interface->CreateCallback(
-			Module,
-			YYTK::EVENT_FRAME,
-			ObjectBehaviorRun,
-			0);
-
-		yytk_interface->CreateCallback(
-			Module,
-			YYTK::EVENT_OBJECT_CALL,
-			GMHooks::FloorData,
-			0);
-	}
-
-	CScript* script_data = nullptr;
-	int script_index = 0;
-	PVOID original_function = nullptr;
-
-	TRoutine game_function = nullptr;
-	TRoutine original_builtin_function = nullptr;
-
-	if (firstLoad)
-	{
-		g_YYTKInterface->GetNamedRoutinePointer(
-			"gml_Script_music_jukebox_get_songs",
-			reinterpret_cast<PVOID*>(&script_data)
-		);
-		MmCreateHook(
-			g_ArSelfModule,
-			"Jukebox Injection",
-			script_data->m_Functions->m_ScriptFunction,
-			GMHooks::JukeboxInjection,
-			&original_function
-		);
-
-		g_YYTKInterface->GetNamedRoutinePointer(
-			"gml_Script_music_do",
-			reinterpret_cast<PVOID*>(&script_data)
-		);
-		MmCreateHook(
-			g_ArSelfModule,
-			"MusicDo",
-			script_data->m_Functions->m_ScriptFunction,
-			GMHooks::MusicDo,
-			&original_function
-		);
-
-		g_YYTKInterface->GetNamedRoutinePointer(
-			"gml_Script_music_do_loop",
-			reinterpret_cast<PVOID*>(&script_data)
-		);
-		MmCreateHook(
-			g_ArSelfModule,
-			"MusicDoLoop",
-			script_data->m_Functions->m_ScriptFunction,
-			GMHooks::MusicDoLoop,
-			&original_function
-		);
-
-		g_YYTKInterface->GetNamedRoutinePointer(
-			"gml_Script_anon_gml_Object_obj_boss_setter_Create_0_29_gml_Object_obj_boss_setter_Create_0",
-			reinterpret_cast<PVOID*>(&script_data)
-		);
-		MmCreateHook(
-			g_ArSelfModule,
-			"MusicDoLoop",
-			script_data->m_Functions->m_ScriptFunction,
-			GMHooks::ChooseBossIntro,
-			&original_function
-		);
-
-		g_YYTKInterface->GetNamedRoutinePointer(
-			"gml_Script_music_do_loop_from_start",
-			reinterpret_cast<PVOID*>(&script_data)
-		);
-		MmCreateHook(
-			g_ArSelfModule,
-			"MusicDoLoopFromStart",
-			script_data->m_Functions->m_ScriptFunction,
-			GMHooks::MusicDoLoopFromStart,
-			&original_function
-		);
-
-		g_YYTKInterface->GetNamedRoutinePointer(
-			"gml_Script_enemy_damage",
-			reinterpret_cast<PVOID*>(&script_data)
-		);
-		MmCreateHook(
-			g_ArSelfModule,
-			"EnemyDamage",
-			script_data->m_Functions->m_ScriptFunction,
-			GMHooks::EnemyDamage,
-			&original_function
-		);
-
-		g_YYTKInterface->GetNamedRoutinePointer(
-			"gml_Script_player_takeHit",
-			reinterpret_cast<PVOID*>(&script_data)
-		);
-		MmCreateHook(
-			g_ArSelfModule,
-			"PlayerTakeHit",
-			script_data->m_Functions->m_ScriptFunction,
-			GMHooks::PlayerTakeHit,
-			&original_function
-		);
-
-		g_YYTKInterface->GetNamedRoutinePointer(
-			"gml_Script_button_exit_to_menu",
-			reinterpret_cast<PVOID*>(&script_data)
-		);
-		MmCreateHook(
-			g_ArSelfModule,
-			"ReloadAllMods",
-			script_data->m_Functions->m_ScriptFunction,
-			GMHooks::ReloadAllMods,
-			&original_function
-		);
 	}
 
 	int size = g_YYTKInterface->CallBuiltin("array_length", { GMWrappers::GetGlobal("gen_list") }).ToInt64();
@@ -731,94 +651,207 @@ void LoadMods(AurieModule* Module)
 
 	GMWrappers::CallGameScript("gml_Script_load_room_files", {});
 
-	if (firstLoad)
-	{
-		g_YYTKInterface->GetNamedRoutinePointer(
-			"gml_Script_instance_create",
-			reinterpret_cast<PVOID*>(&script_data)
-		);
-		MmCreateHook(
-			g_ArSelfModule,
-			"SpawnRoomObject",
-			script_data->m_Functions->m_ScriptFunction,
-			GMHooks::SpawnRoomObject,
-			&original_function
-		);
+	RestoreRoomFiles();
 
-		g_YYTKInterface->GetNamedRoutinePointer(
-			"gml_Script_write_savedata",
-			reinterpret_cast<PVOID*>(&script_data)
-		);
-		MmCreateHook(
-			g_ArSelfModule,
-			"WriteSaveData",
-			script_data->m_Functions->m_ScriptFunction,
-			GMHooks::WriteSaveData,
-			&original_function
-		);
-
-		g_YYTKInterface->GetNamedRoutinePointer(
-			"gml_Script_write_midsave",
-			reinterpret_cast<PVOID*>(&script_data)
-		);
-		MmCreateHook(
-			g_ArSelfModule,
-			"WriteMidSave",
-			script_data->m_Functions->m_ScriptFunction,
-			GMHooks::WriteMidSave,
-			&original_function
-		);
-
-		g_YYTKInterface->GetNamedRoutinePointer(
-			"gml_GlobalScript_button_exit_out",
-			reinterpret_cast<PVOID*>(&script_data)
-		);
-		MmCreateHook(
-			g_ArSelfModule,
-			"ExitGame",
-			script_data->m_Functions->m_ScriptFunction,
-			GMHooks::ExitGame,
-			&original_function
-		);
-
-		g_YYTKInterface->GetNamedRoutinePointer(
-			"gml_Script_button_start",
-			reinterpret_cast<PVOID*>(&script_data)
-		);
-		MmCreateHook(
-			g_ArSelfModule,
-			"EnterRun",
-			script_data->m_Functions->m_ScriptFunction,
-			GMHooks::EnterRun,
-			&original_function
-		);
-
-		g_YYTKInterface->GetNamedRoutinePointer(
-			"gml_Object_obj_beacon_Other_25",
-			reinterpret_cast<PVOID*>(&script_data)
-		);
-		MmCreateHook(
-			g_ArSelfModule,
-			"ChooseBossIntro",
-			script_data->m_Functions->m_ScriptFunction,
-			GMHooks::ChooseBossIntro,
-			&original_function
-		);
-
-		MmCreateHook(
-			Module,
-			"QL_WriteFile",
-			WriteFile,
-			WriteFileHook,
-			reinterpret_cast<PVOID*>(&g_WriteFileTrampoline)
-		);
-	}
-
-	UnloadRoomFiles();
-
-	g_YYTKInterface->CallBuiltin("instance_activate_all", {});
 	loadingMods = false;
-	firstLoad = false;
+}
+
+static void RegisterHooks(AurieModule* Module) {
+	yytk_interface->CreateCallback(
+		Module,
+		YYTK::EVENT_OBJECT_CALL,
+		GMHooks::EnemyData,
+		0);
+
+	yytk_interface->CreateCallback(
+		Module,
+		YYTK::EVENT_FRAME,
+		ObjectBehaviorRun,
+		0);
+
+	yytk_interface->CreateCallback(
+		Module,
+		YYTK::EVENT_OBJECT_CALL,
+		GMHooks::FloorData,
+		0);
+
+	CScript* script_data = nullptr;
+	PVOID original_function = nullptr;
+
+	g_YYTKInterface->GetNamedRoutinePointer(
+		"gml_Script_music_jukebox_get_songs",
+		reinterpret_cast<PVOID*>(&script_data)
+	);
+	MmCreateHook(
+		g_ArSelfModule,
+		"Jukebox Injection",
+		script_data->m_Functions->m_ScriptFunction,
+		GMHooks::JukeboxInjection,
+		&original_function
+	);
+
+	g_YYTKInterface->GetNamedRoutinePointer(
+		"gml_Script_music_do",
+		reinterpret_cast<PVOID*>(&script_data)
+	);
+	MmCreateHook(
+		g_ArSelfModule,
+		"MusicDo",
+		script_data->m_Functions->m_ScriptFunction,
+		GMHooks::MusicDo,
+		&original_function
+	);
+
+	g_YYTKInterface->GetNamedRoutinePointer(
+		"gml_Script_music_do_loop",
+		reinterpret_cast<PVOID*>(&script_data)
+	);
+	MmCreateHook(
+		g_ArSelfModule,
+		"MusicDoLoop",
+		script_data->m_Functions->m_ScriptFunction,
+		GMHooks::MusicDoLoop,
+		&original_function
+	);
+
+	g_YYTKInterface->GetNamedRoutinePointer(
+		"gml_Script_anon_gml_Object_obj_boss_setter_Create_0_29_gml_Object_obj_boss_setter_Create_0",
+		reinterpret_cast<PVOID*>(&script_data)
+	);
+	MmCreateHook(
+		g_ArSelfModule,
+		"MusicDoLoop",
+		script_data->m_Functions->m_ScriptFunction,
+		GMHooks::ChooseBossIntro,
+		&original_function
+	);
+
+	g_YYTKInterface->GetNamedRoutinePointer(
+		"gml_Script_music_do_loop_from_start",
+		reinterpret_cast<PVOID*>(&script_data)
+	);
+	MmCreateHook(
+		g_ArSelfModule,
+		"MusicDoLoopFromStart",
+		script_data->m_Functions->m_ScriptFunction,
+		GMHooks::MusicDoLoopFromStart,
+		&original_function
+	);
+
+	g_YYTKInterface->GetNamedRoutinePointer(
+		"gml_Script_enemy_damage",
+		reinterpret_cast<PVOID*>(&script_data)
+	);
+	MmCreateHook(
+		g_ArSelfModule,
+		"EnemyDamage",
+		script_data->m_Functions->m_ScriptFunction,
+		GMHooks::EnemyDamage,
+		&original_function
+	);
+
+	g_YYTKInterface->GetNamedRoutinePointer(
+		"gml_Script_player_takeHit",
+		reinterpret_cast<PVOID*>(&script_data)
+	);
+	MmCreateHook(
+		g_ArSelfModule,
+		"PlayerTakeHit",
+		script_data->m_Functions->m_ScriptFunction,
+		GMHooks::PlayerTakeHit,
+		&original_function
+	);
+
+	g_YYTKInterface->GetNamedRoutinePointer(
+		"gml_Script_button_exit_to_menu",
+		reinterpret_cast<PVOID*>(&script_data)
+	);
+	MmCreateHook(
+		g_ArSelfModule,
+		"ReloadAllMods",
+		script_data->m_Functions->m_ScriptFunction,
+		GMHooks::ReloadAllMods,
+		&original_function
+	);
+	g_YYTKInterface->GetNamedRoutinePointer(
+		"gml_Script_instance_create",
+		reinterpret_cast<PVOID*>(&script_data)
+	);
+	MmCreateHook(
+		g_ArSelfModule,
+		"SpawnRoomObject",
+		script_data->m_Functions->m_ScriptFunction,
+		GMHooks::SpawnRoomObject,
+		&original_function
+	);
+
+	g_YYTKInterface->GetNamedRoutinePointer(
+		"gml_Script_write_savedata",
+		reinterpret_cast<PVOID*>(&script_data)
+	);
+	MmCreateHook(
+		g_ArSelfModule,
+		"WriteSaveData",
+		script_data->m_Functions->m_ScriptFunction,
+		GMHooks::WriteSaveData,
+		&original_function
+	);
+
+	g_YYTKInterface->GetNamedRoutinePointer(
+		"gml_Script_write_midsave",
+		reinterpret_cast<PVOID*>(&script_data)
+	);
+	MmCreateHook(
+		g_ArSelfModule,
+		"WriteMidSave",
+		script_data->m_Functions->m_ScriptFunction,
+		GMHooks::WriteMidSave,
+		&original_function
+	);
+
+	g_YYTKInterface->GetNamedRoutinePointer(
+		"gml_GlobalScript_button_exit_out",
+		reinterpret_cast<PVOID*>(&script_data)
+	);
+	MmCreateHook(
+		g_ArSelfModule,
+		"ExitGame",
+		script_data->m_Functions->m_ScriptFunction,
+		GMHooks::ExitGame,
+		&original_function
+	);
+
+	g_YYTKInterface->GetNamedRoutinePointer(
+		"gml_Script_button_start",
+		reinterpret_cast<PVOID*>(&script_data)
+	);
+	MmCreateHook(
+		g_ArSelfModule,
+		"EnterRun",
+		script_data->m_Functions->m_ScriptFunction,
+		GMHooks::EnterRun,
+		&original_function
+	);
+
+	g_YYTKInterface->GetNamedRoutinePointer(
+		"gml_Object_obj_beacon_Other_25",
+		reinterpret_cast<PVOID*>(&script_data)
+	);
+	MmCreateHook(
+		g_ArSelfModule,
+		"ChooseBossIntro",
+		script_data->m_Functions->m_ScriptFunction,
+		GMHooks::ChooseBossIntro,
+		&original_function
+	);
+
+	MmCreateHook(
+		Module,
+		"QL_WriteFile",
+		WriteFile,
+		WriteFileHook,
+		reinterpret_cast<PVOID*>(&g_WriteFileTrampoline)
+	);
 }
 
 EXPORTED AurieStatus ModuleInitialize(
@@ -839,6 +872,15 @@ EXPORTED AurieStatus ModuleInitialize(
 
 	DatabaseLoader::g_YYTKInterface = yytk_interface;
 
+#ifdef _DEBUG
+
+	g_YYTKInterface->PrintWarning("Myriad.dll was compiled in Debug mode which has a different ABI. Refusing to execute to prevent crashing");
+
+	return AURIE_MODULE_INITIALIZATION_FAILED;
+
+#endif
+
+
 	yytk_interface->CreateCallback(
 		Module,
 		YYTK::EVENT_OBJECT_CALL,
@@ -848,13 +890,18 @@ EXPORTED AurieStatus ModuleInitialize(
 	if (!AurieSuccess(last_status))
 		return AURIE_MODULE_DEPENDENCY_NOT_RESOLVED;
 
-	loadingMods = true;
-
 	g_YYTKInterface->CallBuiltin("instance_deactivate_object", { g_YYTKInterface->CallBuiltin("asset_get_index", {"obj_intro"}) });
 
-	std::thread LoadModsThread(LoadMods, Module);
+	LoadMods();
+	RegisterHooks(Module);
 
-	LoadModsThread.join();
+	g_YYTKInterface->CallBuiltin("instance_activate_all", {});
+
+	//TODO: check that the array functions do not already work
+	//check that the value being overriden is 0
+	//check that array functions work after the override
+	g_YYTKInterface->PrintWarning("I'm about to do some sketchy stuff !");
+	*(int64_t*)((char *)g_YYTKInterface + 0x3C0) = 0x90;
 
 	return AURIE_SUCCESS;
 }
